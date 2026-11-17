@@ -21,11 +21,11 @@ final class PlayerDetailViewModel: ObservableObject {
         loading = true; errorMessage = nil
         do {
             if isPitcher {
-                let (_, stints) = try await MLBClient.pitcherLines(personId: personId, season: season)
+                let stints = try await MLBClient.pitcherLines(personId: personId, season: season)
                 guard generation.isCurrent(mine) else { return }   // superseded
                 pitcherStints = stints.filter { ($0.pitcher?.bf ?? 0) > 0 }
             } else {
-                let (_, stints) = try await MLBClient.batterLines(personId: personId, season: season)
+                let stints = try await MLBClient.batterLines(personId: personId, season: season)
                 guard generation.isCurrent(mine) else { return }   // superseded
                 batterStints = stints.filter { ($0.batter?.pa ?? 0) > 0 }
             }
@@ -37,33 +37,24 @@ final class PlayerDetailViewModel: ObservableObject {
         loading = false
     }
 
-    /// Stints aggregated by level (handles multiple stints at the same level).
-    func batterByLevel() -> [(level: String, sportId: Int, counts: BatterCounts)] {
+    /// Stints aggregated by level (handles multiple stints at the same level),
+    /// highest level first.
+    func batterByLevel() -> [(level: Int, counts: BatterCounts)] {
         var map: [Int: BatterCounts] = [:]
-        var levelName: [Int: String] = [:]
         for s in batterStints {
             guard let b = s.batter else { continue }
-            map[s.sportId, default: BatterCounts()] = map[s.sportId, default: BatterCounts()] + b
-            levelName[s.sportId] = s.level
+            map[s.level] = (map[s.level] ?? BatterCounts()) + b
         }
-        return allSportIds.compactMap { sid in
-            guard let c = map[sid], let lvl = levelName[sid] else { return nil }
-            return (level: lvl, sportId: sid, counts: c)
-        }
+        return Level.all.compactMap { level in map[level].map { (level: level, counts: $0) } }
     }
 
-    func pitcherByLevel() -> [(level: String, sportId: Int, counts: PitcherCounts)] {
+    func pitcherByLevel() -> [(level: Int, counts: PitcherCounts)] {
         var map: [Int: PitcherCounts] = [:]
-        var levelName: [Int: String] = [:]
         for s in pitcherStints {
             guard let p = s.pitcher else { continue }
-            map[s.sportId, default: PitcherCounts()] = map[s.sportId, default: PitcherCounts()] + p
-            levelName[s.sportId] = s.level
+            map[s.level] = (map[s.level] ?? PitcherCounts()) + p
         }
-        return allSportIds.compactMap { sid in
-            guard let c = map[sid], let lvl = levelName[sid] else { return nil }
-            return (level: lvl, sportId: sid, counts: c)
-        }
+        return Level.all.compactMap { level in map[level].map { (level: level, counts: $0) } }
     }
 }
 
@@ -103,6 +94,9 @@ struct PlayerDetailView: View {
             }
             .padding()
         }
+        // The grouped background is what makes the white level cards read as
+        // cards in light mode; on the plain background they vanish into it.
+        .background(Color(.systemGroupedBackground))
         .navigationTitle(fullName)
         .navigationBarTitleDisplayMode(.inline)
         .task(id: season) { await vm.load(personId: personId, season: season, isPitcher: isPitcher) }
@@ -134,16 +128,17 @@ struct PlayerDetailView: View {
                 .foregroundStyle(.secondary)
         } else {
             let filters = filterStore.filters.batterFilters
-            ForEach(levels, id: \.sportId) { row in
-                batterLevelCard(row.level, row.counts, filters: filters)
+            ForEach(levels, id: \.level) { row in
+                batterLevelCard(Level.abbrev(row.level), row.counts, filters: filters)
             }
-            if levels.count > 1 {
-                let combined = levels.map(\.counts).reduce(BatterCounts(), +)
-                let milb = levels.filter { milbSportIds.contains($0.sportId) }.map(\.counts).reduce(BatterCounts(), +)
-                batterLevelCard("Combined (MiLB)", milb, filters: filters)
-                if levels.contains(where: { $0.sportId == 1 }) {
-                    batterLevelCard("Combined (All)", combined, filters: filters)
-                }
+            // A combined card only where it adds something: two or more minor
+            // league levels, or the majors on top of any minor league time.
+            let minors = levels.filter { $0.level != Level.mlb }
+            if minors.count > 1 {
+                batterLevelCard("Combined (MiLB)", minors.map(\.counts).reduce(BatterCounts(), +), filters: filters)
+            }
+            if minors.count < levels.count, !minors.isEmpty {
+                batterLevelCard("Combined (All)", levels.map(\.counts).reduce(BatterCounts(), +), filters: filters)
             }
         }
     }
@@ -155,26 +150,22 @@ struct PlayerDetailView: View {
                 GridRow {
                     statCell("PA", String(format: "%.0f", c.pa))
                     statCell("G",  String(format: "%.0f", c.gamesPlayed))
-                    statCell("AVG", Metrics.format(.avg, Metrics.compute(.avg, from: c) ?? 0))
+                    statCell("AVG", Metrics.text(.avg, from: c))
                 }
                 GridRow {
-                    statCell("OBP", Metrics.format(.obp, Metrics.compute(.obp, from: c) ?? 0))
-                    statCell("SLG", Metrics.format(.slg, Metrics.compute(.slg, from: c) ?? 0))
-                    statCell("OPS", Metrics.format(.ops, Metrics.compute(.ops, from: c) ?? 0))
+                    statCell("OBP", Metrics.text(.obp, from: c))
+                    statCell("SLG", Metrics.text(.slg, from: c))
+                    statCell("OPS", Metrics.text(.ops, from: c))
                 }
                 GridRow {
-                    statCell("ISO", Metrics.format(.iso, Metrics.compute(.iso, from: c) ?? 0))
-                    statCell("K%",  Metrics.format(BatterMetric.kPct, Metrics.compute(BatterMetric.kPct, from: c) ?? 0))
-                    statCell("BB%", Metrics.format(BatterMetric.bbPct, Metrics.compute(BatterMetric.bbPct, from: c) ?? 0))
+                    statCell("ISO", Metrics.text(.iso, from: c))
+                    statCell("K%",  Metrics.text(BatterMetric.kPct, from: c))
+                    statCell("BB%", Metrics.text(BatterMetric.bbPct, from: c))
                 }
                 GridRow {
-                    statCell("SB",  Metrics.format(.sb, Metrics.compute(.sb, from: c) ?? 0))
-                    if let sbp = Metrics.compute(.sbPct, from: c) {
-                        statCell("SB%", Metrics.format(.sbPct, sbp))
-                    } else {
-                        statCell("SB%", "—")
-                    }
-                    statCell("BB/K", Metrics.format(.bbk, Metrics.compute(.bbk, from: c) ?? 0))
+                    statCell("SB",  Metrics.text(.sb, from: c))
+                    statCell("SB%", Metrics.text(.sbPct, from: c))
+                    statCell("BB/K", Metrics.text(.bbk, from: c))
                 }
             }
             if !filters.isEmpty {
@@ -198,16 +189,15 @@ struct PlayerDetailView: View {
                 .foregroundStyle(.secondary)
         } else {
             let filters = filterStore.filters.pitcherFilters
-            ForEach(levels, id: \.sportId) { row in
-                pitcherLevelCard(row.level, row.counts, filters: filters)
+            ForEach(levels, id: \.level) { row in
+                pitcherLevelCard(Level.abbrev(row.level), row.counts, filters: filters)
             }
-            if levels.count > 1 {
-                let combined = levels.map(\.counts).reduce(PitcherCounts(), +)
-                let milb = levels.filter { milbSportIds.contains($0.sportId) }.map(\.counts).reduce(PitcherCounts(), +)
-                pitcherLevelCard("Combined (MiLB)", milb, filters: filters)
-                if levels.contains(where: { $0.sportId == 1 }) {
-                    pitcherLevelCard("Combined (All)", combined, filters: filters)
-                }
+            let minors = levels.filter { $0.level != Level.mlb }
+            if minors.count > 1 {
+                pitcherLevelCard("Combined (MiLB)", minors.map(\.counts).reduce(PitcherCounts(), +), filters: filters)
+            }
+            if minors.count < levels.count, !minors.isEmpty {
+                pitcherLevelCard("Combined (All)", levels.map(\.counts).reduce(PitcherCounts(), +), filters: filters)
             }
         }
     }
@@ -229,14 +219,14 @@ struct PlayerDetailView: View {
                     statCell("GS",  String(format: "%.0f", c.gamesStarted))
                 }
                 GridRow {
-                    statCell("ERA",  Metrics.format(.era,  Metrics.compute(.era,  from: c) ?? 0))
-                    statCell("WHIP", Metrics.format(.whip, Metrics.compute(.whip, from: c) ?? 0))
-                    statCell("BAA",  Metrics.format(.baa,  Metrics.compute(.baa,  from: c) ?? 0))
+                    statCell("ERA",  Metrics.text(.era, from: c))
+                    statCell("WHIP", Metrics.text(.whip, from: c))
+                    statCell("BAA",  Metrics.text(.baa, from: c))
                 }
                 GridRow {
-                    statCell("K%",    Metrics.format(PitcherMetric.kPct, Metrics.compute(PitcherMetric.kPct, from: c) ?? 0))
-                    statCell("BB%",   Metrics.format(PitcherMetric.bbPct, Metrics.compute(PitcherMetric.bbPct, from: c) ?? 0))
-                    statCell("K-BB%", Metrics.format(.kbbPct, Metrics.compute(.kbbPct, from: c) ?? 0))
+                    statCell("K%",    Metrics.text(PitcherMetric.kPct, from: c))
+                    statCell("BB%",   Metrics.text(PitcherMetric.bbPct, from: c))
+                    statCell("K-BB%", Metrics.text(.kbbPct, from: c))
                 }
             }
             if !filters.isEmpty {

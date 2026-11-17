@@ -66,11 +66,41 @@ struct Org: Identifiable, Hashable {
     let name: String
 }
 
-struct AffiliateTeam: Identifiable, Hashable {
+/// An MLB club or one of its affiliates.
+struct Team: Identifiable, Hashable {
     let id: Int
     let name: String
-    let level: String
+    /// The MLB club at the top of the organization (its own id for an MLB club).
+    let orgId: Int
     let sportId: Int
+    let leagueId: Int?
+    let isActive: Bool
+    var level: Int { Level.code(sportId: sportId, leagueId: leagueId) }
+}
+
+/// Where a player stands with one club, read from that club's roster.
+struct RosterStatus: Equatable {
+    let onIL: Bool
+    /// "Released", "Retired", "Free agent" or "Traded" once the club has let
+    /// him go; nil while he is still theirs. Short-lived statuses (paternity,
+    /// bereavement, restricted, development list) all count as still theirs.
+    let departure: String?
+
+    init(description: String?) {
+        let text = description ?? "Active"
+        onIL = text.contains("Injured")
+        if text.contains("Released") {
+            departure = "Released"
+        } else if text.contains("Retired") {
+            departure = "Retired"
+        } else if text.contains("Free Agent") {
+            departure = "Free agent"
+        } else if text.contains("Traded") {
+            departure = "Traded"
+        } else {
+            departure = nil
+        }
+    }
 }
 
 /// A player on a team's roster (pre-filter candidate).
@@ -84,8 +114,10 @@ struct RosterPlayer: Identifiable {
     let isBatter: Bool
     let teamName: String
     let teamId: Int
-    let sportId: Int
-    let onIL: Bool
+    let level: Int
+    let status: RosterStatus
+    var onIL: Bool { status.onIL }
+    var departure: String? { status.departure }
     var id: Int { personId }
 }
 
@@ -132,8 +164,7 @@ struct PitcherCounts {
 struct Stint: Identifiable {
     let id = UUID()
     let teamName: String
-    let level: String
-    let sportId: Int
+    let level: Int
     let batter: BatterCounts?
     let pitcher: PitcherCounts?
 }
@@ -280,8 +311,20 @@ enum PitcherRole: String, CaseIterable, Identifiable {
 enum BatterPosition: String, CaseIterable, Identifiable {
     case any = "Any"
     case c = "C", first = "1B", second = "2B", third = "3B"
-    case ss = "SS", of = "OF", dh = "DH"
+    case ss = "SS", infield = "IF", of = "OF", dh = "DH"
     var id: String { rawValue }
+
+    /// The roster abbreviations each choice covers. IF and OF take in the
+    /// specific spots and the generic listing, which is all many rookie-level
+    /// rosters give ("IF", "OF").
+    func matches(_ rosterPosition: String) -> Bool {
+        switch self {
+        case .any: return true
+        case .infield: return ["1B", "2B", "3B", "SS", "IF"].contains(rosterPosition)
+        case .of: return ["LF", "CF", "RF", "OF"].contains(rosterPosition)
+        default: return rosterPosition == rawValue
+        }
+    }
 }
 
 struct MatchResult: Identifiable {
@@ -291,32 +334,61 @@ struct MatchResult: Identifiable {
     let position: String
     let teamName: String
     let matchedLevel: String    // "AAA" or "Combined"
-    let referenceSportId: Int?  // for status flag computation
+    let referenceLevel: Int     // the level a "now promoted / demoted" note is measured from
     let age: Int?
     let onIL: Bool
+    /// "Released", "Retired"... when no club has him any more; nil otherwise.
+    let departure: String?
     let levelChangeNote: String? // "now promoted to AAA" / "now demoted to A"
     let filterValues: [FilterValue]  // metric values for the active filters, in filter order
 }
 
-// MARK: - Level helpers
+// MARK: - Levels
 
-/// Short display abbreviation for a sport ID.
-func levelAbbrev(sportId: Int) -> String {
-    switch sportId {
-    case 1: return "MLB"
-    case 11: return "AAA"
-    case 12: return "AA"
-    case 13: return "A+"
-    case 14: return "A"
-    case 16: return "Rk-C"
-    default: return ""
+/// A level is MLB's sportId, with one exception: the Dominican Summer League
+/// shares sportId 16 with the Arizona and Florida complex leagues and is told
+/// apart by its league id, so it gets a code of its own.
+enum Level {
+    static let mlb = 1, aaa = 11, aa = 12, highA = 13, lowA = 14
+    /// Class A Short Season and Rookie Advanced ended after 2020. Nothing is
+    /// searched there; the player screen shows them for older seasons.
+    static let shortSeasonA = 15, rookieAdvanced = 5442
+    /// The Arizona and Florida complex leagues.
+    static let complex = 16
+    static let dsl = 16_130
+
+    static let dslLeagueId = 130
+    static let complexLeagueIds = [121, 124]
+    /// The sportIds the team list is asked for.
+    static let sportIds = [mlb, aaa, aa, highA, lowA, complex]
+
+    /// The levels a search covers, highest first.
+    static let searchable = [aaa, aa, highA, lowA, complex, dsl]
+    /// Every level the app can show, highest first.
+    static let all = [mlb, aaa, aa, highA, lowA, shortSeasonA, rookieAdvanced, complex, dsl]
+
+    static func code(sportId: Int, leagueId: Int?) -> Int {
+        sportId == 16 && leagueId == dslLeagueId ? dsl : sportId
     }
-}
 
-let milbSportIds = [11, 12, 13, 14, 16]
-let allSportIds  = [1, 11, 12, 13, 14, 16]
+    /// Short display abbreviation.
+    static func abbrev(_ level: Int) -> String {
+        switch level {
+        case mlb: return "MLB"
+        case aaa: return "AAA"
+        case aa: return "AA"
+        case highA: return "A+"
+        case lowA: return "A"
+        case shortSeasonA: return "A-"
+        case rookieAdvanced: return "Rk+"
+        case complex: return "Rk-C"
+        case dsl: return "DSL"
+        default: return ""
+        }
+    }
 
-/// Order index — lower == higher level (MLB == 0).
-func levelOrder(sportId: Int) -> Int {
-    allSportIds.firstIndex(of: sportId) ?? Int.max
+    /// Order index — lower == higher level (MLB == 0).
+    static func order(_ level: Int) -> Int {
+        all.firstIndex(of: level) ?? Int.max
+    }
 }

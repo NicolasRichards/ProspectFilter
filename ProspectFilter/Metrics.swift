@@ -78,16 +78,51 @@ enum Metrics {
         }
     }
 
+    // MARK: - Display precision
+
+    /// How many decimal places each metric is shown with. Filters are judged at
+    /// the same precision, so a hitter shown at .300 passes "AVG ≥ .300" even
+    /// when the unrounded figure is .2996: what the screen shows is what counts.
+    static func decimals(_ metric: BatterMetric) -> Int {
+        switch metric {
+        case .avg, .obp, .slg, .ops, .iso: return 3
+        case .sb, .g: return 0
+        case .sbPct, .bbPct, .kPct: return 1
+        case .bbk: return 2
+        }
+    }
+
+    static func decimals(_ metric: PitcherMetric) -> Int {
+        switch metric {
+        case .era, .whip: return 2
+        case .baa: return 3
+        case .kPct, .bbPct, .kbbPct: return 1
+        case .g, .gs: return 0
+        }
+    }
+
+    /// The value counted in units of its last shown digit (.2996 at three
+    /// places is 300). Formatting and filtering both go through this, so they
+    /// can't round a borderline value differently. Stays a Double so an
+    /// infinite BB/K passes through untouched.
+    private static func shown(_ value: Double, places: Int) -> Double {
+        (value * pow(10, Double(places))).rounded()
+    }
+
     // MARK: - Filter evaluation
 
     static func passes(_ filter: BatterFilter, counts: BatterCounts) -> Bool {
         guard let v = compute(filter.metric, from: counts) else { return false }
-        return filter.comparator == .atLeast ? v >= filter.value : v <= filter.value
+        let places = decimals(filter.metric)
+        let value = shown(v, places: places), cutoff = shown(filter.value, places: places)
+        return filter.comparator == .atLeast ? value >= cutoff : value <= cutoff
     }
 
     static func passes(_ filter: PitcherFilter, counts: PitcherCounts) -> Bool {
         guard let v = compute(filter.metric, from: counts) else { return false }
-        return filter.comparator == .atLeast ? v >= filter.value : v <= filter.value
+        let places = decimals(filter.metric)
+        let value = shown(v, places: places), cutoff = shown(filter.value, places: places)
+        return filter.comparator == .atLeast ? value >= cutoff : value <= cutoff
     }
 
     // MARK: - Formatting
@@ -96,7 +131,7 @@ enum Metrics {
     /// values at or above 1 keep the whole part ("1.050"). OPS routinely clears
     /// 1.000, so the leading digit can never be dropped unconditionally.
     static func rate(_ value: Double) -> String {
-        let thousandths = Int((abs(value) * 1000).rounded())
+        let thousandths = Int(abs(shown(value, places: 3)))
         let sign = value < 0 ? "-" : ""
         let whole = thousandths / 1000
         let frac = thousandths % 1000
@@ -112,23 +147,33 @@ enum Metrics {
         case .sb, .g:
             return String(format: "%.0f", value)
         case .sbPct, .bbPct, .kPct:
-            return String(format: "%.1f%%", value)
+            return String(format: "%.1f%%", shown(value, places: 1) / 10)
         case .bbk:
-            return value.isInfinite ? "∞" : String(format: "%.2f", value)
+            return value.isInfinite ? "∞" : String(format: "%.2f", shown(value, places: 2) / 100)
         }
     }
 
     static func format(_ metric: PitcherMetric, _ value: Double) -> String {
         switch metric {
         case .era, .whip:
-            return String(format: "%.2f", value)
+            return String(format: "%.2f", shown(value, places: 2) / 100)
         case .baa:
             return rate(value)
         case .kPct, .bbPct, .kbbPct:
-            return String(format: "%.1f%%", value)
+            return String(format: "%.1f%%", shown(value, places: 1) / 10)
         case .g, .gs:
             return String(format: "%.0f", value)
         }
+    }
+
+    /// A metric as a stat card shows it: a dash when it can't be computed (no
+    /// at-bats, no outs recorded) rather than a zero that reads as a real figure.
+    static func text(_ metric: BatterMetric, from counts: BatterCounts) -> String {
+        compute(metric, from: counts).map { format(metric, $0) } ?? "—"
+    }
+
+    static func text(_ metric: PitcherMetric, from counts: PitcherCounts) -> String {
+        compute(metric, from: counts).map { format(metric, $0) } ?? "—"
     }
 
     // MARK: - IP display

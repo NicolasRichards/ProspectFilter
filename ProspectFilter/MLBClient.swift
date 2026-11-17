@@ -73,104 +73,176 @@ enum MLBClient {
         return try JSONDecoder().decode(T.self, from: data)
     }
 
-    // MARK: - Orgs
+    // MARK: - Short-term memory
+
+    /// MLB marks its stats as fresh for five minutes. They are kept here that
+    /// long, so a changed filter or cohort setting re-uses what the last search
+    /// fetched instead of downloading it all again.
+    static let dataLifetime: TimeInterval = 300
+
+    private actor Shelf<Key: Hashable & Sendable, Value: Sendable> {
+        private var items: [Key: (value: Value, stored: Date)] = [:]
+        private let lifetime: TimeInterval
+        init(lifetime: TimeInterval) { self.lifetime = lifetime }
+
+        func value(for key: Key) -> Value? {
+            guard let item = items[key], Date().timeIntervalSince(item.stored) < lifetime else { return nil }
+            return item.value
+        }
+
+        func values(for keys: [Key]) -> [Key: Value] {
+            var out: [Key: Value] = [:]
+            for key in keys { out[key] = value(for: key) }
+            return out
+        }
+
+        func store(_ value: Value, for key: Key) { items[key] = (value, Date()) }
+
+        func store(_ values: [Key: Value]) {
+            let now = Date()
+            for (key, value) in values { items[key] = (value, now) }
+        }
+    }
+
+    /// Splits ids into the 100-at-a-time groups the people endpoint takes.
+    private static func chunks(_ ids: [Int]) -> [[Int]] {
+        stride(from: 0, to: ids.count, by: 100).map { Array(ids[$0..<min($0 + 100, ids.count)]) }
+    }
+
+    // MARK: - Teams
+
+    private static let teamShelf = Shelf<Int, [Team]>(lifetime: .infinity)
+
+    /// Every MLB club and affiliate for a season. `nil` means right now, which
+    /// is what a player's current team is matched against. Kept for the
+    /// session: a team's level and parent club don't change while the app is open.
+    static func teams(season: Int?) async throws -> [Team] {
+        if let held = await teamShelf.value(for: season ?? 0) { return held }
+        var query = ["sportIds": Level.sportIds.map(String.init).joined(separator: ","),
+                     "fields": "teams,id,name,parentOrgId,active,sport,id,league,id"]
+        if let season { query["season"] = "\(season)" }
+        let resp: TeamsResponse = try await get("teams", query)
+        let teams = resp.teams.compactMap { t -> Team? in
+            guard let sportId = t.sport?.id else { return nil }
+            return Team(id: t.id, name: t.name, orgId: t.parentOrgId ?? t.id,
+                        sportId: sportId, leagueId: t.league?.id, isActive: t.active ?? true)
+        }
+        if !teams.isEmpty { await teamShelf.store(teams, for: season ?? 0) }
+        return teams
+    }
 
     static func orgs(season: Int) async throws -> [Org] {
-        let resp: TeamsResponse = try await get("teams", ["sportId": "1", "season": "\(season)"])
-        return resp.teams
-            .filter { $0.active ?? true }
+        try await teams(season: season)
+            .filter { $0.sportId == Level.mlb && $0.isActive }
             .map { Org(id: $0.id, name: $0.name) }
             .sorted { $0.name < $1.name }
     }
 
-    static func affiliateTeams(orgId: Int, season: Int) async throws -> [AffiliateTeam] {
-        let resp: TeamsResponse = try await get(
-            "teams",
-            ["sportIds": allSportIds.map(String.init).joined(separator: ","), "season": "\(season)"]
-        )
-        return resp.teams
-            .filter { $0.id == orgId || $0.parentOrgId == orgId }
-            .map { AffiliateTeam(id: $0.id, name: $0.name, level: $0.sport?.name ?? "", sportId: $0.sport?.id ?? 0) }
-            .sorted { levelOrder(sportId: $0.sportId) < levelOrder(sportId: $1.sportId) }
-    }
-
-    static func teamsAtLevel(sportId: Int, season: Int) async throws -> [AffiliateTeam] {
-        let resp: TeamsResponse = try await get("teams", ["sportId": "\(sportId)", "season": "\(season)"])
-        return resp.teams.map {
-            AffiliateTeam(id: $0.id, name: $0.name, level: $0.sport?.name ?? "", sportId: $0.sport?.id ?? sportId)
-        }
-    }
-
     // MARK: - Rosters
 
-    /// Players on a team's full-season roster (active or IL only).
-    static func rosterPlayers(team: AffiliateTeam, season: Int) async throws -> [RosterPlayer] {
+    private struct RosterKey: Hashable, Sendable { let teamId: Int; let season: Int }
+    private struct RosterEntry: Sendable {
+        let personId: Int
+        let fullName: String
+        let position: String
+        let isPitcher: Bool
+        let isBatter: Bool
+        let status: RosterStatus
+    }
+    private static let rosterShelf = Shelf<RosterKey, [RosterEntry]>(lifetime: dataLifetime)
+
+    /// A team's full-season roster: everyone who was on it at some point in
+    /// the season, each with the status he last had there. That includes
+    /// players the club has since released or traded — see `RosterStatus`.
+    private static func roster(teamId: Int, season: Int) async throws -> [RosterEntry] {
+        let key = RosterKey(teamId: teamId, season: season)
+        if let held = await rosterShelf.value(for: key) { return held }
         let resp: RosterResponse = try await get(
-            "teams/\(team.id)/roster", ["rosterType": "fullSeason", "season": "\(season)"])
-        return (resp.roster ?? []).compactMap { e -> RosterPlayer? in
+            "teams/\(teamId)/roster",
+            ["rosterType": "fullSeason", "season": "\(season)",
+             "fields": "roster,person,id,fullName,position,abbreviation,type,status,description"])
+        let entries = (resp.roster ?? []).compactMap { e -> RosterEntry? in
             // A roster slot with no usable person record (missing id/name)
             // is skipped rather than failing the whole team's decode.
             guard let personId = e.person.id, let fullName = e.person.fullName else { return nil }
-            // Every entry the API returns is part of this team's full-season
-            // roster in some capacity — don't second-guess that by excluding
-            // anyone whose status isn't literally "Active"/"Injured"; a
-            // routine short-lived status (Paternity List, Bereavement List,
-            // Restricted List, etc.) shouldn't make a qualifying player
-            // silently vanish from search. Only "Injured"-containing
-            // statuses get the IL badge.
-            let s = e.status?.description ?? "Active"
-            let onIL = s.contains("Injured")
             // A two-way player (position abbreviation "TWP") pitches and
             // bats — searchable from either mode, not just one.
             let posType = e.position?.type
             let posAbbrev = e.position?.abbreviation
             let isTwoWay = posAbbrev == "TWP"
             let isPurePitcher = posType == "Pitcher" || posAbbrev == "P"
-            return RosterPlayer(
-                personId: personId, fullName: fullName,
-                position: posAbbrev ?? "",
-                isPitcher: isTwoWay || isPurePitcher,
-                isBatter: isTwoWay || !isPurePitcher,
-                teamName: team.name, teamId: team.id, sportId: team.sportId, onIL: onIL)
+            return RosterEntry(
+                personId: personId, fullName: fullName, position: posAbbrev ?? "",
+                isPitcher: isTwoWay || isPurePitcher, isBatter: isTwoWay || !isPurePitcher,
+                status: RosterStatus(description: e.status?.description))
+        }
+        await rosterShelf.store(entries, for: key)
+        return entries
+    }
+
+    /// The search candidates on one team's roster.
+    static func rosterPlayers(team: Team, season: Int) async throws -> [RosterPlayer] {
+        try await roster(teamId: team.id, season: season).map { e in
+            RosterPlayer(personId: e.personId, fullName: e.fullName, position: e.position,
+                         isPitcher: e.isPitcher, isBatter: e.isBatter,
+                         teamName: team.name, teamId: team.id, level: team.level, status: e.status)
         }
     }
 
-    /// IL status map for a team (personId → onIL). Used for status-flag resolution.
-    static func teamILStatus(teamId: Int, season: Int) async throws -> [Int: Bool] {
-        let resp: RosterResponse = try await get(
-            "teams/\(teamId)/roster", ["rosterType": "fullSeason", "season": "\(season)"])
-        var out: [Int: Bool] = [:]
-        for e in resp.roster ?? [] {
-            guard let personId = e.person.id else { continue }
-            let s = e.status?.description ?? "Active"
-            out[personId] = s.contains("Injured")
+    /// personId → standing with one team, for any team id (a player's current
+    /// team may be an MLB club or one a search didn't read).
+    static func rosterStatus(teamId: Int, season: Int) async throws -> [Int: RosterStatus] {
+        var out: [Int: RosterStatus] = [:]
+        for e in try await roster(teamId: teamId, season: season) where out[e.personId] == nil {
+            out[e.personId] = e.status
         }
         return out
     }
 
     // MARK: - Ages (season age as of July 1 of the season year)
 
+    /// Birth dates don't change, so they are kept for the session.
+    private static let birthDateShelf = Shelf<Int, String>(lifetime: .infinity)
+
     /// Returns the known ages plus whether any chunk failed to load — a
     /// failure must not be indistinguishable from "this player has no
     /// birth date," since the caller uses a missing age to exclude a
     /// candidate from a Max Age search.
     static func seasonAges(personIds: [Int], season: Int) async -> (ages: [Int: Int], incomplete: Bool) {
-        var out: [Int: Int] = [:]
+        var birthDates = await birthDateShelf.values(for: personIds)
+        let missing = personIds.filter { birthDates[$0] == nil }
         var incomplete = false
-        for start in stride(from: 0, to: personIds.count, by: 100) {
-            let chunk = Array(personIds[start..<min(start + 100, personIds.count)])
-            guard let resp: PeopleBirthResponse = try? await get(
-                "people", ["personIds": chunk.map(String.init).joined(separator: ",")]) else {
-                incomplete = true
-                continue
-            }
-            for p in resp.people {
-                if let bd = p.birthDate, let age = seasonAge(birthDate: bd, season: season) {
-                    out[p.id] = age
+        if !missing.isEmpty {
+            let loads: [[Int: String]?] = await withTaskGroup(of: [Int: String]?.self) { group in
+                for chunk in chunks(missing) {
+                    group.addTask {
+                        // Only the birth date is asked for: the full record is 25 times the size.
+                        guard let resp: PeopleBirthResponse = try? await get(
+                            "people",
+                            ["personIds": chunk.map(String.init).joined(separator: ","),
+                             "fields": "people,id,birthDate"]) else { return nil }
+                        var out: [Int: String] = [:]
+                        for p in resp.people { out[p.id] = p.birthDate }
+                        return out
+                    }
                 }
+                var all: [[Int: String]?] = []
+                for await load in group { all.append(load) }
+                return all
             }
+            var fresh: [Int: String] = [:]
+            for load in loads {
+                guard let load else { incomplete = true; continue }
+                fresh.merge(load) { first, _ in first }
+            }
+            await birthDateShelf.store(fresh)
+            birthDates.merge(fresh) { first, _ in first }
         }
-        return (out, incomplete)
+        var ages: [Int: Int] = [:]
+        for (id, birthDate) in birthDates {
+            if let age = seasonAge(birthDate: birthDate, season: season) { ages[id] = age }
+        }
+        return (ages, incomplete)
     }
 
     /// MLB seasons and birth dates are always Gregorian, regardless of the
@@ -197,125 +269,176 @@ enum MLBClient {
         return gregorianUTC.dateComponents([.year], from: dob, to: july1).year
     }
 
-    // MARK: - Current team info (for status flags)
+    // MARK: - Current team (for status flags)
 
-    /// personId → current team id. The currentTeam hydrate carries no sport,
-    /// so the team's level comes from `teamSportIds` instead.
+    private struct CurrentTeam: Sendable { let id: Int? }
+    private static let currentTeamShelf = Shelf<Int, CurrentTeam>(lifetime: dataLifetime)
+
+    /// personId → the team he is with right now. A released player keeps the
+    /// team that released him here; the hydrate carries no level, so the
+    /// team's level and organization come from `teams(season: nil)`.
     static func currentTeamIds(personIds: [Int]) async throws -> [Int: Int] {
-        var out: [Int: Int] = [:]
-        for start in stride(from: 0, to: personIds.count, by: 100) {
-            let chunk = Array(personIds[start..<min(start + 100, personIds.count)])
-            let resp: PersonCurrentTeamResponse = try await get(
-                "people",
-                ["personIds": chunk.map(String.init).joined(separator: ","),
-                 "hydrate": "currentTeam"])
-            for p in resp.people {
-                if let tid = p.currentTeam?.id { out[p.id] = tid }
+        let held = await currentTeamShelf.values(for: personIds)
+        let missing = personIds.filter { held[$0] == nil }
+        var fresh: [Int: CurrentTeam] = [:]
+        if !missing.isEmpty {
+            fresh = try await withThrowingTaskGroup(of: [Int: CurrentTeam].self) { group in
+                for chunk in chunks(missing) {
+                    group.addTask {
+                        let resp: PersonCurrentTeamResponse = try await get(
+                            "people",
+                            ["personIds": chunk.map(String.init).joined(separator: ","),
+                             "hydrate": "currentTeam",
+                             "fields": "people,id,currentTeam,id"])
+                        // Everyone asked about gets an entry, so a player with
+                        // no current team isn't asked about again next search.
+                        var out: [Int: CurrentTeam] = [:]
+                        for id in chunk { out[id] = CurrentTeam(id: nil) }
+                        for p in resp.people { out[p.id] = CurrentTeam(id: p.currentTeam?.id) }
+                        return out
+                    }
+                }
+                var all: [Int: CurrentTeam] = [:]
+                for try await part in group { all.merge(part) { _, latest in latest } }
+                return all
             }
+            await currentTeamShelf.store(fresh)
         }
+        var out: [Int: Int] = [:]
+        for (id, team) in held { out[id] = team.id }
+        for (id, team) in fresh { out[id] = team.id }
         return out
     }
 
-    /// teamId → sportId for every MLB and minor league team this season. No
-    /// `season` parameter: it's matched against a player's team right now.
-    /// Cached for the session once it loads (~160 KB, and a team's level doesn't change mid-session).
-    @MainActor static func teamSportIds() async throws -> [Int: Int] {
-        if let cached = teamSportCache { return cached }
-        let resp: TeamsResponse = try await get(
-            "teams", ["sportIds": allSportIds.map(String.init).joined(separator: ",")])
-        var out: [Int: Int] = [:]
-        for t in resp.teams {
-            if let sid = t.sport?.id { out[t.id] = sid }
+    // MARK: - Season stats, a whole level at a time
+
+    private struct TableKey: Hashable, Sendable { let level: Int; let season: Int }
+    private static let batterShelf = Shelf<TableKey, [Int: BatterCounts]>(lifetime: dataLifetime)
+    private static let pitcherShelf = Shelf<TableKey, [Int: PitcherCounts]>(lifetime: dataLifetime)
+
+    private static let hitStatFields =
+        "plateAppearances,atBats,hits,baseOnBalls,hitByPitch,sacFlies,strikeOuts,stolenBases,caughtStealing,totalBases,gamesPlayed"
+    private static let pitchStatFields =
+        "strikeOuts,baseOnBalls,hits,homeRuns,battersFaced,atBats,holds,saves,gamesPitched,gamesStarted,earnedRuns,inningsPitched"
+    private static let leagueWidePageSize = 2000
+
+    /// Every hitter's line at one level, keyed by player: one request for the
+    /// level (two for the complex leagues) rather than one per player.
+    static func batterTable(level: Int, season: Int) async throws -> [Int: BatterCounts] {
+        let key = TableKey(level: level, season: season)
+        if let held = await batterShelf.value(for: key) { return held }
+        let pools: [[Int: HitStat]] = try await leagueWideLines(statGroup: "hitting", level: level, season: season, statFields: hitStatFields)
+        var table: [Int: BatterCounts] = [:]
+        for pool in pools {
+            for (personId, stat) in pool { table[personId] = (table[personId] ?? BatterCounts()) + stat.counts }
         }
-        if !out.isEmpty { teamSportCache = out }
-        return out
+        await batterShelf.store(table, for: key)
+        return table
     }
-    @MainActor private static var teamSportCache: [Int: Int]?
 
-    // MARK: - Season stats
+    /// Every pitcher's line at one level, keyed by player.
+    static func pitcherTable(level: Int, season: Int) async throws -> [Int: PitcherCounts] {
+        let key = TableKey(level: level, season: season)
+        if let held = await pitcherShelf.value(for: key) { return held }
+        let pools: [[Int: PitchStat]] = try await leagueWideLines(statGroup: "pitching", level: level, season: season, statFields: pitchStatFields)
+        var table: [Int: PitcherCounts] = [:]
+        for pool in pools {
+            for (personId, stat) in pool { table[personId] = (table[personId] ?? PitcherCounts()) + stat.counts }
+        }
+        await pitcherShelf.store(table, for: key)
+        return table
+    }
 
-    /// `sportIds` defaults to every level including MLB (the detail screen);
-    /// search passes only the minor league levels it actually judges.
-    static func batterLines(personId: Int, season: Int, sportIds: [Int] = allSportIds) async throws -> (BatterCounts, [Stint]) {
-        var bySport: [Int: [HitSplit]] = [:]
-        try await withThrowingTaskGroup(of: (Int, [HitSplit]).self) { group in
-            for sid in sportIds {
+    /// The API's line per player for a level, one dictionary per pool asked.
+    /// Within a pool a player has a single row, already totalled across any
+    /// teams he played for there, so the caller only adds across pools.
+    private static func leagueWideLines<Stat: Decodable & Sendable>(
+        statGroup: String, level: Int, season: Int, statFields: String
+    ) async throws -> [[Int: Stat]] {
+        // The complex leagues and the DSL share sportId 16, so each is asked for by league.
+        let pools: [[String: String]]
+        switch level {
+        case Level.dsl:
+            pools = [["sportId": "16", "leagueId": "\(Level.dslLeagueId)"]]
+        case Level.complex:
+            pools = Level.complexLeagueIds.map { ["sportId": "16", "leagueId": "\($0)"] }
+        default:
+            pools = [["sportId": "\(level)"]]
+        }
+        return try await withThrowingTaskGroup(of: [Int: Stat].self) { group in
+            for pool in pools {
                 group.addTask {
-                    // A level the player never played at returns 200 with empty
-                    // stats, so a throw here is a real failure: propagate it
-                    // rather than judging the player on the levels that loaded.
-                    let resp: HitStatsResponse = try await get(
-                        "people/\(personId)/stats",
-                        ["stats": "season", "group": "hitting", "season": "\(season)", "sportId": "\(sid)"])
-                    return (sid, resp.stats.flatMap { $0.splits })
+                    var lines: [Int: Stat] = [:]
+                    var received = 0
+                    // A level is one or two pages; the cap only guards against
+                    // an answer that never reports its end.
+                    for _ in 0..<25 {
+                        var query = pool
+                        query["stats"] = "season"
+                        query["group"] = statGroup
+                        query["season"] = "\(season)"
+                        query["playerPool"] = "ALL"
+                        query["limit"] = "\(leagueWidePageSize)"
+                        query["offset"] = "\(received)"
+                        query["fields"] = "stats,totalSplits,splits,player,id,stat," + statFields
+                        let resp: LeagueStatsResponse<Stat> = try await get("stats", query)
+                        guard let page = resp.stats.first, !page.splits.isEmpty else { break }
+                        for split in page.splits {
+                            if let personId = split.player?.id { lines[personId] = split.stat }
+                        }
+                        received += page.splits.count
+                        // Without a total, a short page is the last one.
+                        let total = page.totalSplits ?? (page.splits.count < leagueWidePageSize ? received : Int.max)
+                        if received >= total { break }
+                    }
+                    return lines
                 }
             }
-            for try await (sid, splits) in group { bySport[sid] = splits }
+            var all: [[Int: Stat]] = []
+            for try await lines in group { all.append(lines) }
+            return all
         }
-        var agg = BatterCounts()
-        var stints: [Stint] = []
-        for sid in sportIds {
-            for split in (bySport[sid] ?? []) where split.team != nil {
-                let c = split.stat.counts
-                agg = agg + c
-                stints.append(Stint(teamName: split.team?.name ?? "—",
-                                    level: levelAbbrev(sportId: sid), sportId: sid,
-                                    batter: c, pitcher: nil))
-            }
-        }
-        return (agg, stints)
     }
 
-    /// `sportIds` defaults to every level including MLB (the detail screen);
-    /// search passes only the minor league levels it actually judges.
-    static func pitcherLines(personId: Int, season: Int, sportIds: [Int] = allSportIds) async throws -> (PitcherCounts, [Stint]) {
-        var bySport: [Int: [PitchSplit]] = [:]
-        try await withThrowingTaskGroup(of: (Int, [PitchSplit]).self) { group in
-            for sid in sportIds {
-                group.addTask {
-                    // A level the player never played at returns 200 with empty
-                    // stats, so a throw here is a real failure: propagate it
-                    // rather than judging the player on the levels that loaded.
-                    let resp: PitchStatsResponse = try await get(
-                        "people/\(personId)/stats",
-                        ["stats": "season", "group": "pitching", "season": "\(season)", "sportId": "\(sid)"])
-                    return (sid, resp.stats.flatMap { $0.splits })
-                }
-            }
-            for try await (sid, splits) in group { bySport[sid] = splits }
-        }
-        var agg = PitcherCounts()
-        var stints: [Stint] = []
-        for sid in sportIds {
-            for split in (bySport[sid] ?? []) where split.team != nil {
-                let c = split.stat.counts
-                agg = agg + c
-                stints.append(Stint(teamName: split.team?.name ?? "—",
-                                    level: levelAbbrev(sportId: sid), sportId: sid,
-                                    batter: nil, pitcher: c))
-            }
-        }
-        return (agg, stints)
+    // MARK: - One player's season, every level
+
+    /// The sportIds a player's own lines are kept for: the majors, the present
+    /// minor league levels, and the two that ended after 2020.
+    private static let playerSportIds: Set<Int> =
+        [Level.mlb, Level.aaa, Level.aa, Level.highA, Level.lowA, Level.shortSeasonA, Level.rookieAdvanced, Level.complex]
+
+    private static func playerQuery(statGroup: String, season: Int, statFields: String) -> [String: String] {
+        // "mlb_milb" returns the majors and every minor league level in one
+        // answer; asking level by level took six requests and never asked for
+        // the short-season levels at all.
+        ["stats": "season", "group": statGroup, "season": "\(season)", "leagueListId": "mlb_milb",
+         "fields": "stats,splits,sport,id,league,id,team,id,name,stat," + statFields]
     }
 
-    /// Batting counts aggregated at ONE level (handles multiple stints at the same level).
-    static func batterCountsAtLevel(personId: Int, season: Int, sportId: Int) async throws -> BatterCounts? {
-        let resp: HitStatsResponse = try await get(
-            "people/\(personId)/stats",
-            ["stats": "season", "group": "hitting", "season": "\(season)", "sportId": "\(sportId)"])
-        var agg = BatterCounts(); var any = false
-        for g in resp.stats { for sp in g.splits where sp.team != nil { agg = agg + sp.stat.counts; any = true } }
-        return any ? agg : nil
+    /// The level of one team's row, or nil for a row to leave out: a subtotal
+    /// across teams (no team; the team rows already add up to it) or a league
+    /// the app doesn't show.
+    private static func shownLevel<Stat>(of split: PlayerSplit<Stat>) -> Int? {
+        guard split.team != nil, let sportId = split.sport?.id, playerSportIds.contains(sportId) else { return nil }
+        return Level.code(sportId: sportId, leagueId: split.league?.id)
     }
 
-    /// Pitching counts aggregated at ONE level.
-    static func pitcherCountsAtLevel(personId: Int, season: Int, sportId: Int) async throws -> PitcherCounts? {
-        let resp: PitchStatsResponse = try await get(
-            "people/\(personId)/stats",
-            ["stats": "season", "group": "pitching", "season": "\(season)", "sportId": "\(sportId)"])
-        var agg = PitcherCounts(); var any = false
-        for g in resp.stats { for sp in g.splits where sp.team != nil { agg = agg + sp.stat.counts; any = true } }
-        return any ? agg : nil
+    static func batterLines(personId: Int, season: Int) async throws -> [Stint] {
+        let resp: PlayerStatsResponse<HitStat> = try await get(
+            "people/\(personId)/stats", playerQuery(statGroup: "hitting", season: season, statFields: hitStatFields))
+        return resp.stats.flatMap { $0.splits }.compactMap { split in
+            guard let level = shownLevel(of: split) else { return nil }
+            return Stint(teamName: split.team?.name ?? "—", level: level, batter: split.stat.counts, pitcher: nil)
+        }
+    }
+
+    static func pitcherLines(personId: Int, season: Int) async throws -> [Stint] {
+        let resp: PlayerStatsResponse<PitchStat> = try await get(
+            "people/\(personId)/stats", playerQuery(statGroup: "pitching", season: season, statFields: pitchStatFields))
+        return resp.stats.flatMap { $0.splits }.compactMap { split in
+            guard let level = shownLevel(of: split) else { return nil }
+            return Stint(teamName: split.team?.name ?? "—", level: level, batter: nil, pitcher: split.stat.counts)
+        }
     }
 }
 
@@ -323,16 +446,17 @@ enum MLBClient {
 
 private struct TeamsResponse: Decodable { let teams: [TeamDTO] }
 private struct TeamDTO: Decodable {
-    let id: Int; let name: String; let parentOrgId: Int?; let sport: NamedRef?; let active: Bool?
+    let id: Int; let name: String; let parentOrgId: Int?; let sport: IdRef?; let league: IdRef?; let active: Bool?
 }
+private struct IdRef: Decodable { let id: Int? }
 private struct NamedRef: Decodable { let id: Int?; let name: String? }
 
-private struct RosterResponse: Decodable { let roster: [RosterEntry]? }
-private struct RosterEntry: Decodable { let person: PersonRef; let position: Position?; let status: RosterStatus? }
-private struct RosterStatus: Decodable { let description: String? }
+private struct RosterResponse: Decodable { let roster: [RosterEntryDTO]? }
+private struct RosterEntryDTO: Decodable { let person: PersonRef; let position: Position?; let status: RosterStatusDTO? }
+private struct RosterStatusDTO: Decodable { let description: String? }
 // Optional, unlike most id/name fields, so one roster slot with a missing
 // person record (a data gap, a placeholder entry) doesn't throw out the
-// whole team's roster — rosterPlayers/teamILStatus skip just that entry.
+// whole team's roster — `roster` skips just that entry.
 private struct PersonRef: Decodable { let id: Int?; let fullName: String? }
 private struct Position: Decodable { let abbreviation: String?; let type: String? }
 
@@ -346,10 +470,23 @@ private struct PersonCurrentTeam: Decodable {
 }
 private struct TeamRef: Decodable { let id: Int }
 
-private struct HitStatsResponse: Decodable { let stats: [HitStatGroup] }
-private struct HitStatGroup: Decodable { let splits: [HitSplit] }
-private struct HitSplit: Decodable { let team: NamedRef?; let stat: HitStat }
-private struct HitStat: Decodable {
+/// League-wide stats: one row per player.
+private struct LeagueStatsResponse<Stat: Decodable & Sendable>: Decodable { let stats: [LeagueStatGroup<Stat>] }
+private struct LeagueStatGroup<Stat: Decodable & Sendable>: Decodable {
+    let totalSplits: Int?
+    let splits: [LeagueSplit<Stat>]
+}
+private struct LeagueSplit<Stat: Decodable & Sendable>: Decodable { let player: PlayerRef?; let stat: Stat }
+private struct PlayerRef: Decodable { let id: Int }
+
+/// One player's stats: one row per team, plus teamless subtotal rows.
+private struct PlayerStatsResponse<Stat: Decodable>: Decodable { let stats: [PlayerStatGroup<Stat>] }
+private struct PlayerStatGroup<Stat: Decodable>: Decodable { let splits: [PlayerSplit<Stat>] }
+private struct PlayerSplit<Stat: Decodable>: Decodable {
+    let team: NamedRef?; let sport: IdRef?; let league: IdRef?; let stat: Stat
+}
+
+private struct HitStat: Decodable, Sendable {
     let plateAppearances: Int?
     let atBats: Int?
     let hits: Int?
@@ -373,10 +510,7 @@ private struct HitStat: Decodable {
     }
 }
 
-private struct PitchStatsResponse: Decodable { let stats: [PitchStatGroup] }
-private struct PitchStatGroup: Decodable { let splits: [PitchSplit] }
-private struct PitchSplit: Decodable { let team: NamedRef?; let stat: PitchStat }
-private struct PitchStat: Decodable {
+private struct PitchStat: Decodable, Sendable {
     let strikeOuts: Int?
     let baseOnBalls: Int?
     let hits: Int?

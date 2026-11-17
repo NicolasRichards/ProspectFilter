@@ -32,6 +32,8 @@ struct FiltersView: View {
                 ForEach(PlayerMode.allCases) { Text($0.rawValue).tag($0.rawValue) }
             }
             .pickerStyle(.segmented)
+        } header: {
+            AppTitle()
         }
     }
 
@@ -43,8 +45,11 @@ struct FiltersView: View {
                 Text("Minimum PA")
                 Spacer()
                 if filterStore.filters.minPA != FilterSet().minPA {
+                    // Borderless, so only the word is tappable: a plain button
+                    // in a form row turns the whole row into the button.
                     Button("Reset") { filterStore.filters.minPA = FilterSet().minPA }
                         .font(.caption)
+                        .buttonStyle(.borderless)
                 }
                 Button {
                     withAnimation(.easeInOut(duration: 0.2)) { showPAPicker.toggle() }
@@ -102,6 +107,7 @@ struct FiltersView: View {
                 if filterStore.filters.minIP != FilterSet().minIP {
                     Button("Reset") { filterStore.filters.minIP = FilterSet().minIP }
                         .font(.caption)
+                        .buttonStyle(.borderless)
                 }
                 Button {
                     withAnimation(.easeInOut(duration: 0.2)) { showIPPicker.toggle() }
