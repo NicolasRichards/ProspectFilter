@@ -131,6 +131,7 @@ enum Metrics {
     /// values at or above 1 keep the whole part ("1.050"). OPS routinely clears
     /// 1.000, so the leading digit can never be dropped unconditionally.
     static func rate(_ value: Double) -> String {
+        guard value.isFinite else { return value.isNaN ? "—" : "∞" }
         let thousandths = Int(abs(shown(value, places: 3)))
         let sign = value < 0 ? "-" : ""
         let whole = thousandths / 1000

@@ -93,7 +93,7 @@ struct RosterStatus: Equatable {
             departure = "Released"
         } else if text.contains("Retired") {
             departure = "Retired"
-        } else if text.contains("Free Agent") {
+        } else if text.contains("Free Agen") {    // "Free Agent" and "Declared Free Agency"
             departure = "Free agent"
         } else if text.contains("Traded") {
             departure = "Traded"
