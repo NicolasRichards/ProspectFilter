@@ -1,8 +1,8 @@
 import Foundation
 
 /// Discards stale async work without relying on `Task.isCancelled` (a
-/// caller may not cancel the underlying Task at all — see `PlayerDetailView`'s
-/// `.task(id:)`, which starts a fresh task rather than cancelling explicitly).
+/// caller may not cancel the underlying Task at all, and a cancelled one can
+/// still finish before the work that replaced it — see `PlayerDetailViewModel`).
 /// Call `next()` synchronously when starting new work to get a token, do the
 /// `await` work, then check `isCurrent(token)` before publishing any of its
 /// results — a call whose token is no longer current was superseded by a
@@ -297,7 +297,7 @@ struct PitcherFilter: Identifiable, Codable, Equatable {
 
 // MARK: - Match results
 
-struct FilterValue {
+struct FilterValue: Equatable {
     let label: String
     let formatted: String
     let sortValue: Double
@@ -327,7 +327,7 @@ enum BatterPosition: String, CaseIterable, Identifiable {
     }
 }
 
-struct MatchResult: Identifiable {
+struct MatchResult: Identifiable, Equatable {
     var id: Int { personId }
     let personId: Int
     let fullName: String

@@ -71,6 +71,13 @@ final class MainViewModel: ObservableObject {
     /// — and can't clear `searching` out from under it.
     private var generation = TaskGeneration()
 
+    /// The page a result opens on: the mode and season these results were built
+    /// with, not the live pickers (see `resultsMode`).
+    func page(for result: MatchResult) -> PickedPlayer {
+        PickedPlayer(personId: result.personId, fullName: result.fullName,
+                     isPitcher: resultsMode == .pitchers, season: resultsSeason ?? season)
+    }
+
     /// Computed, not stored — a long-lived instance (the app is rarely force-quit)
     /// must still pick up a new season in April instead of freezing at
     /// whatever year it happened to be constructed in.
@@ -510,8 +517,12 @@ final class MainViewModel: ObservableObject {
 // MARK: - View
 
 struct MainView: View {
+    @ObservedObject var vm: MainViewModel
+    /// The person ID of the result whose page is showing.
+    @Binding var selection: Int?
+    /// False on a phone, where a row leads to its page and has the arrow to say so.
+    let isBesidePage: Bool
     @EnvironmentObject private var filterStore: FilterStore
-    @StateObject private var vm = MainViewModel()
     @AppStorage("playerMode") private var modeRaw: String = PlayerMode.batters.rawValue
 
     private var mode: PlayerMode { PlayerMode(rawValue: modeRaw) ?? .batters }
@@ -519,7 +530,7 @@ struct MainView: View {
     private let levels: [(String, Int)] = Level.searchable.map { (Level.abbrev($0), $0) }
 
     var body: some View {
-        Form {
+        List(selection: $selection) {
                 // Find Players at top so it's always visible
                 Section {
                     Button {
@@ -596,15 +607,22 @@ struct MainView: View {
                 if let results = vm.results {
                     Section {
                         ForEach(results) { r in
-                            NavigationLink {
-                                // The mode these results were built with, not the
-                                // live picker — see MainViewModel.resultsMode.
-                                PlayerDetailView(personId: r.personId, fullName: r.fullName,
-                                                 isPitcher: (vm.resultsMode ?? mode) == .pitchers,
-                                                 season: vm.resultsSeason ?? vm.season)
-                            } label: {
+                            // Tagged, not a NavigationLink: a tap can then only set
+                            // `selection`, where a link might instead be answered by
+                            // the stack Help slides over, which has no page for it.
+                            HStack {
                                 resultRow(r)
+                                if !isBesidePage {
+                                    Spacer()
+                                    Image(systemName: "chevron.forward")
+                                        .font(.footnote.weight(.semibold))
+                                        .foregroundStyle(Color(.tertiaryLabel))
+                                        .accessibilityHidden(true)
+                                }
                             }
+                            .accessibilityElement(children: .combine)
+                            .accessibilityAddTraits(.isButton)
+                            .tag(r.personId)
                         }
                     } header: {
                         TabSectionHeader(
@@ -621,6 +639,8 @@ struct MainView: View {
                     }
                 }
             }
+        // What Form gives; a List here because only a List has a selection
+        .listStyle(.insetGrouped)
         .tint(.green)
         .task { await vm.loadOrgs() }
         .onReceive(filterStore.$filters) { newFilters in

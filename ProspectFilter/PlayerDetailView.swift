@@ -7,7 +7,7 @@ final class PlayerDetailViewModel: ObservableObject {
     @Published var loading = true
     @Published var errorMessage: String?
 
-    /// `.task(id: season)` cancels the previous load when the user changes
+    /// The page cancels the previous load when the user changes
     /// years, but cancellation doesn't stop it from finishing first — its
     /// cancelled network call typically fails faster than the new one
     /// succeeds. Without this, the old load could flip `loading` back to
@@ -58,11 +58,24 @@ final class PlayerDetailViewModel: ObservableObject {
     }
 }
 
+/// A player to show, and the season and role his page opens on.
+struct PickedPlayer: Hashable {
+    let personId: Int
+    let fullName: String
+    let isPitcher: Bool
+    let season: Int
+}
+
 struct PlayerDetailView: View {
     let personId: Int
     let fullName: String
     let isPitcher: Bool
+    /// Beside the list there is no navigation bar to carry the name.
+    let isBesideList: Bool
     @State private var season: Int
+    /// Kept here rather than in a `.task`: on a phone, a split view can report a
+    /// page gone while it is still on screen, which would end its load for good.
+    @State private var load: Task<Void, Never>?
 
     @EnvironmentObject private var filterStore: FilterStore
     @StateObject private var vm = PlayerDetailViewModel()
@@ -70,26 +83,33 @@ struct PlayerDetailView: View {
     private let minYear = 2005
     private var maxYear: Int { currentCalendarYear() }
 
-    init(personId: Int, fullName: String, isPitcher: Bool, season: Int) {
-        self.personId = personId
-        self.fullName = fullName
-        self.isPitcher = isPitcher
-        _season = State(initialValue: season)
+    init(_ player: PickedPlayer, isBesideList: Bool) {
+        personId = player.personId
+        fullName = player.fullName
+        isPitcher = player.isPitcher
+        self.isBesideList = isBesideList
+        _season = State(initialValue: player.season)
     }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
+                if isBesideList {
+                    Text(fullName)
+                        .font(.title2.bold())
+                        .accessibilityAddTraits(.isHeader)
+                }
                 yearBar
                 if vm.loading {
-                    ProgressView("Loading \(season) line…")
+                    ProgressView("Loading \(String(season)) line…")
                         .frame(maxWidth: .infinity).padding(.top, 40)
                 } else if let err = vm.errorMessage {
                     Text(err).foregroundStyle(.red).padding()
-                } else if isPitcher {
-                    pitcherContent
                 } else {
-                    batterContent
+                    // As many cards across as fit, each filling its column
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 250), spacing: 16, alignment: .top)], spacing: 16) {
+                        if isPitcher { pitcherContent } else { batterContent }
+                    }
                 }
             }
             .padding()
@@ -99,7 +119,10 @@ struct PlayerDetailView: View {
         .background(Color(.systemGroupedBackground))
         .navigationTitle(fullName)
         .navigationBarTitleDisplayMode(.inline)
-        .task(id: season) { await vm.load(personId: personId, season: season, isPitcher: isPitcher) }
+        .onChange(of: season, initial: true) {
+            load?.cancel()
+            load = Task { await vm.load(personId: personId, season: season, isPitcher: isPitcher) }
+        }
     }
 
     // MARK: - Year bar
@@ -116,6 +139,9 @@ struct PlayerDetailView: View {
                 Image(systemName: "chevron.right.circle.fill").font(.title2)
             }.disabled(season >= maxYear)
         }
+        // Keeps the arrows beside the year they change where the page is wide
+        .frame(maxWidth: 440)
+        .frame(maxWidth: .infinity)
     }
 
     // MARK: - Batter content
@@ -124,7 +150,7 @@ struct PlayerDetailView: View {
     private var batterContent: some View {
         let levels = vm.batterByLevel()
         if levels.isEmpty {
-            Text("No batting stats found for \(season).")
+            Text("No batting stats found for \(String(season)).")
                 .foregroundStyle(.secondary)
         } else {
             let filters = filterStore.filters.batterFilters
@@ -175,6 +201,7 @@ struct PlayerDetailView: View {
                 })
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding()
         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
     }
@@ -185,7 +212,7 @@ struct PlayerDetailView: View {
     private var pitcherContent: some View {
         let levels = vm.pitcherByLevel()
         if levels.isEmpty {
-            Text("No pitching stats found for \(season).")
+            Text("No pitching stats found for \(String(season)).")
                 .foregroundStyle(.secondary)
         } else {
             let filters = filterStore.filters.pitcherFilters
@@ -236,6 +263,7 @@ struct PlayerDetailView: View {
                 })
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding()
         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
     }
@@ -246,7 +274,10 @@ struct PlayerDetailView: View {
         VStack(alignment: .leading, spacing: 2) {
             Text(label).font(.caption2).foregroundStyle(.secondary)
             Text(value).font(.callout.monospacedDigit().weight(.medium))
+                // Large text in a narrow column would push a % onto its own line
+                .lineLimit(1).minimumScaleFactor(0.6)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func filterResults(_ results: [(id: UUID, label: String, passes: Bool)]) -> some View {
