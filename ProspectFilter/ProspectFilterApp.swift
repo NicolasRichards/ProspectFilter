@@ -95,11 +95,10 @@ struct RootView: View {
         .navigationTitle("ProspectFilter")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button { showHelp = true } label: {
-                    Image(systemName: "questionmark.circle")
-                }
-            }
+            // The same button either way, but a new one for each layout: an iPhone
+            // Duo that is folded, opened, turned and folded again loses a button
+            // that was carried across
+            if isBesideList { helpButton } else { helpButton }
             ToolbarItem(placement: .principal) {
                 Picker("", selection: $showFilters) {
                     Text("Filters").tag(true)
@@ -117,6 +116,14 @@ struct RootView: View {
         .environment(\.editMode, $editMode)
         .onChange(of: showFilters) { _, showingFilters in
             if !showingFilters { editMode = .inactive }
+        }
+    }
+
+    private var helpButton: some ToolbarContent {
+        ToolbarItem(placement: .topBarTrailing) {
+            Button { showHelp = true } label: {
+                Image(systemName: "questionmark.circle")
+            }
         }
     }
 
